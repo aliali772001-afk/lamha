@@ -1,0 +1,68 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install NDK and build tools
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/26.1.10909125" >> $GITHUB_ENV
+
+      - name: Cache cargo-apk
+        id: apk-tool
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-apk
+          key: cargo-apk-v1
+
+      - name: Install cargo-apk
+        if: steps.apk-tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-apk
+
+      # The same signing key is reused between builds, so new versions install over old ones.
+      - name: Restore signing key
+        id: key
+        uses: actions/cache@v4
+        with:
+          path: ~/lamha.keystore
+          key: lamha-keystore-v1
+
+      - name: Create signing key (first time only)
+        if: steps.key.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -keystore ~/lamha.keystore -storepass android123 -keypass android123 \
+            -alias lamha -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Lamha"
+
+      - name: Build APK
+        env:
+          CARGO_APK_RELEASE_KEYSTORE: /home/runner/lamha.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android123
+        run: cargo apk build --release --lib
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Lamha - build ${{ github.run_number }}
+          files: target/release/apk/lamha.apk
