@@ -1,6 +1,7 @@
+mod arabic;
 mod gallery;
 mod video;
-pub use gallery::LamhaApp;
+pub use gallery::{setup_fonts, LamhaApp};
 use eframe::egui;
 
 #[cfg(target_os = "android")]
@@ -23,7 +24,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         "Lamha",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::light());
+            setup_fonts(&cc.egui_ctx);
             Ok(Box::new(LamhaApp::new(data_dir)))
         }),
     );

@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,10 +28,6 @@ pub fn read_log() -> String {
 #[derive(Default)]
 struct Info { offset: i32, size: i32, time: i64, flags: u32 }
 
-#[repr(C)]
-#[derive(Default)]
-struct Crop { left: i32, top: i32, right: i32, bottom: i32 }
-
 #[link(name = "mediandk")]
 extern "C" {
     fn AMediaExtractor_new() -> P;
@@ -45,6 +41,8 @@ extern "C" {
     fn AMediaExtractor_advance(e: P) -> bool;
     fn AMediaFormat_delete(f: P) -> i32;
     fn AMediaFormat_getString(f: P, k: *const c_char, v: *mut *const c_char) -> bool;
+    fn AMediaFormat_setInt32(f: P, k: *const c_char, v: i32);
+    fn AMediaFormat_getInt64(f: P, k: *const c_char, v: *mut i64) -> bool;
     fn AMediaFormat_getInt32(f: P, k: *const c_char, v: *mut i32) -> bool;
     fn AMediaCodec_createDecoderByType(mime: *const c_char) -> P;
     fn AMediaCodec_configure(c: P, f: P, window: P, crypto: P, flags: u32) -> i32;
@@ -58,15 +56,6 @@ extern "C" {
     fn AMediaCodec_getOutputBuffer(c: P, i: usize, size: *mut usize) -> *mut u8;
     fn AMediaCodec_getOutputFormat(c: P) -> P;
     fn AMediaCodec_releaseOutputBuffer(c: P, i: usize, render: bool) -> i32;
-    fn AImageReader_new(w: i32, h: i32, format: i32, max: i32, out: *mut P) -> i32;
-    fn AImageReader_getWindow(r: P, out: *mut P) -> i32;
-    fn AImageReader_acquireLatestImage(r: P, out: *mut P) -> i32;
-    fn AImageReader_delete(r: P);
-    fn AImage_getCropRect(i: P, out: *mut Crop) -> i32;
-    fn AImage_getPlaneData(i: P, plane: i32, data: *mut *mut u8, len: *mut i32) -> i32;
-    fn AImage_getPlaneRowStride(i: P, plane: i32, out: *mut i32) -> i32;
-    fn AImage_getPlanePixelStride(i: P, plane: i32, out: *mut i32) -> i32;
-    fn AImage_delete(i: P);
 }
 
 #[link(name = "aaudio")]
@@ -161,41 +150,65 @@ impl Track {
     }
 }
 
-unsafe fn convert(image: P, rotation: i32, max: usize) -> Option<ColorImage> {
-    let mut crop = Crop::default();
-    AImage_getCropRect(image, &mut crop);
-    let mut planes = [(null_mut::<u8>(), 0usize, 0usize, 0usize); 3];
-    for (n, p) in planes.iter_mut().enumerate() {
-        let (mut data, mut len, mut row, mut pixel) = (null_mut(), 0, 0, 0);
-        if AImage_getPlaneData(image, n as i32, &mut data, &mut len) != 0 {
-            return None;
-        }
-        AImage_getPlaneRowStride(image, n as i32, &mut row);
-        AImage_getPlanePixelStride(image, n as i32, &mut pixel);
-        *p = (data, len as usize, row as usize, pixel as usize);
+struct Fmt {
+    stride: usize,
+    slice: usize,
+    planar: bool,
+    left: usize,
+    top: usize,
+    w: usize,
+    h: usize,
+}
+
+unsafe fn read_fmt(codec: P, size: (i32, i32)) -> Fmt {
+    let f = AMediaCodec_getOutputFormat(codec);
+    let width = int(f, b"width\0").unwrap_or(size.0).max(1);
+    let height = int(f, b"height\0").unwrap_or(size.1).max(1);
+    let stride = int(f, b"stride\0").unwrap_or(width).max(width);
+    let slice = int(f, b"slice-height\0").unwrap_or(height).max(height);
+    let color = int(f, b"color-format\0").unwrap_or(21);
+    let left = int(f, b"crop-left\0").unwrap_or(0).max(0);
+    let top = int(f, b"crop-top\0").unwrap_or(0).max(0);
+    let right = int(f, b"crop-right\0").unwrap_or(width - 1);
+    let bottom = int(f, b"crop-bottom\0").unwrap_or(height - 1);
+    AMediaFormat_delete(f);
+    log(&format!("video: color {color} stride {stride} slice {slice}"));
+    Fmt {
+        stride: stride as usize,
+        slice: slice as usize,
+        planar: color == 19,
+        left: left as usize,
+        top: top as usize,
+        w: (right + 1 - left).max(0) as usize,
+        h: (bottom + 1 - top).max(0) as usize,
     }
-    let get = |n: usize, x: usize, y: usize| {
-        let (data, len, row, pixel) = planes[n];
-        let at = (y * row + x * pixel).min(len.saturating_sub(1));
-        *data.add(at) as i32
-    };
-    let (cw, ch) = ((crop.right - crop.left) as usize, (crop.bottom - crop.top) as usize);
-    let step = (cw.max(ch) + max - 1) / max;
-    if step == 0 {
-        return None;
-    }
-    let (w, h) = (cw / step, ch / step);
-    if w == 0 || h == 0 {
+}
+
+/// Converts one decoded YUV 4:2:0 frame (NV12 or I420) to RGB. Every read is bounds-checked.
+fn to_image(buf: &[u8], f: &Fmt, rotation: i32, max: usize) -> Option<ColorImage> {
+    let step = (f.w.max(f.h) + max - 1) / max;
+    let (w, h) = (f.w / step.max(1), f.h / step.max(1));
+    if step == 0 || w == 0 || h == 0 {
         return None;
     }
     let size = if rotation % 180 == 0 { [w, h] } else { [h, w] };
+    let y_len = f.stride * f.slice;
+    let at = |i: usize| buf.get(i).copied().unwrap_or(0) as i32;
     let mut pixels = vec![Color32::BLACK; w * h];
     for y in 0..h {
         for x in 0..w {
-            let (sx, sy) = (crop.left as usize + x * step, crop.top as usize + y * step);
-            let c = 298 * (get(0, sx, sy) - 16) + 128;
-            let (d, e) = (get(1, sx / 2, sy / 2) - 128, get(2, sx / 2, sy / 2) - 128);
-            let px = |v: i32| (v >> 8).clamp(0, 255) as u8;
+            let (sx, sy) = (f.left + x * step, f.top + y * step);
+            let luma = at(sy * f.stride + sx);
+            let (u, v) = if f.planar {
+                let cs = f.stride / 2;
+                (at(y_len + (sy / 2) * cs + sx / 2), at(y_len + (f.slice / 2) * cs + (sy / 2) * cs + sx / 2))
+            } else {
+                let i = y_len + (sy / 2) * f.stride + (sx / 2) * 2;
+                (at(i), at(i + 1))
+            };
+            let c = 298 * (luma - 16) + 128;
+            let (d, e) = (u - 128, v - 128);
+            let px = |n: i32| (n >> 8).clamp(0, 255) as u8;
             let (dx, dy) = match rotation {
                 90 => (h - 1 - y, x),
                 180 => (w - 1 - x, h - 1 - y),
@@ -208,8 +221,14 @@ unsafe fn convert(image: P, rotation: i32, max: usize) -> Option<ColorImage> {
     Some(ColorImage { size, pixels })
 }
 
-/// Decodes frames in order. `show` gets (time in µs, frame producer) and returns false to stop.
-unsafe fn decode_video(path: &Path, max: usize, mut wait: impl FnMut(i64) -> bool, mut show: impl FnMut(ColorImage) -> bool) -> Option<()> {
+/// Decodes frames in order. `wait` paces playback; `show` receives each frame and returns false to stop.
+unsafe fn decode_video(
+    path: &Path,
+    max: usize,
+    shared: Option<&Shared>,
+    mut wait: impl FnMut(i64) -> bool,
+    mut show: impl FnMut(ColorImage) -> bool,
+) -> Option<()> {
     log("video: opening");
     let Some(mut t) = Track::open(path, "video/") else {
         log("video: open failed");
@@ -217,22 +236,28 @@ unsafe fn decode_video(path: &Path, max: usize, mut wait: impl FnMut(i64) -> boo
     };
     let (w, h) = (int(t.format, b"width\0")?, int(t.format, b"height\0")?);
     let rotation = int(t.format, b"rotation-degrees\0").unwrap_or(0);
-    log(&format!("video: {w}x{h} rot {rotation}"));
-    let mut reader = null_mut();
-    if AImageReader_new(w, h, 0x23, 3, &mut reader) != 0 {
-        return None;
+    let mut micros = 0i64;
+    if AMediaFormat_getInt64(t.format, b"durationUs\0".as_ptr().cast(), &mut micros) {
+        if let Some(s) = shared {
+            s.dur.store(micros, SeqCst);
+        }
     }
-    let mut window = null_mut();
-    AImageReader_getWindow(reader, &mut window);
-    let started = t.start(window);
+    log(&format!("video: {w}x{h} rot {rotation}"));
+    // Ask for a flexible YUV layout in ordinary memory; no surface is needed.
+    AMediaFormat_setInt32(t.format, b"color-format\0".as_ptr().cast(), 0x7F420888);
+    let started = t.start(null_mut());
     log(if started { "video: codec started" } else { "video: codec start failed" });
     if started {
-        let mut idle = 0;
-        let mut first = true;
+        let (mut idle, mut first, mut bad) = (0, true, false);
+        let mut fmt: Option<Fmt> = None;
         while idle < 300 {
             t.feed();
             let mut info = Info::default();
             let i = AMediaCodec_dequeueOutputBuffer(t.codec, &mut info, 5000);
+            if i == -2 {
+                fmt = None;
+                continue;
+            }
             if i < 0 {
                 idle += 1;
                 if !wait(-1) {
@@ -245,45 +270,50 @@ unsafe fn decode_video(path: &Path, max: usize, mut wait: impl FnMut(i64) -> boo
                 first = false;
                 log("video: first output");
             }
-            let end = info.flags & 4 != 0;
-            if !wait(info.time) {
-                break;
-            }
-            AMediaCodec_releaseOutputBuffer(t.codec, i as usize, info.size > 0);
+            let mut go = true;
             if info.size > 0 {
-                let mut image = null_mut();
-                for _ in 0..50 {
-                    if AImageReader_acquireLatestImage(reader, &mut image) == 0 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
+                if fmt.is_none() {
+                    fmt = Some(read_fmt(t.codec, (w, h)));
                 }
-                if !image.is_null() {
-                    log("video: image acquired");
-                    let frame = convert(image, rotation, max);
-                    log(if frame.is_some() { "video: frame converted" } else { "video: convert failed" });
-                    AImage_delete(image);
+                let mut cap = 0usize;
+                let ptr = AMediaCodec_getOutputBuffer(t.codec, i as usize, &mut cap);
+                let frame = match (ptr.is_null(), fmt.as_ref()) {
+                    (false, Some(f)) => {
+                        let buf = std::slice::from_raw_parts(ptr, cap);
+                        let start = (info.offset.max(0) as usize).min(cap);
+                        to_image(&buf[start..], f, rotation, max)
+                    }
+                    _ => None,
+                };
+                if frame.is_none() && !bad {
+                    bad = true;
+                    log("video: convert failed");
+                }
+                if !wait(info.time) {
+                    go = false;
+                } else {
+                    if let Some(s) = shared {
+                        s.pos.store(info.time, SeqCst);
+                    }
                     if let Some(f) = frame {
-                        if !show(f) {
-                            break;
-                        }
+                        go = show(f);
                     }
                 }
             }
-            if end {
+            AMediaCodec_releaseOutputBuffer(t.codec, i as usize, false);
+            if !go || info.flags & 4 != 0 {
                 break;
             }
         }
     }
-    drop(t); // The decoder must go before the surface it draws on.
-    AImageReader_delete(reader);
+    drop(t);
     Some(())
 }
 
 pub fn thumbnail(path: &Path, max: u32) -> Option<ColorImage> {
     let mut out = None;
     unsafe {
-        decode_video(path, max as usize, |_| true, |f| {
+        decode_video(path, max as usize, None, |_| true, |f| {
             out = Some(f);
             false
         });
@@ -295,6 +325,8 @@ struct Shared {
     stop: AtomicBool,
     paused: AtomicBool,
     ended: AtomicBool,
+    pos: AtomicI64,
+    dur: AtomicI64,
     seen: Mutex<Instant>,
     frame: Mutex<Option<ColorImage>>,
 }
@@ -375,6 +407,8 @@ impl Player {
             stop: false.into(),
             paused: false.into(),
             ended: false.into(),
+            pos: 0.into(),
+            dur: 0.into(),
             seen: Mutex::new(Instant::now()),
             frame: Mutex::new(None),
         });
@@ -403,7 +437,7 @@ impl Player {
                 !v.stopped()
             };
             unsafe {
-                decode_video(&file, 720, wait, |f| {
+                decode_video(&file, 720, Some(&*v), wait, |f| {
                     *v.frame.lock().unwrap() = Some(f);
                     ctx.request_repaint();
                     !v.stopped()
@@ -418,6 +452,10 @@ impl Player {
     pub fn frame(&self) -> Option<ColorImage> {
         *self.s.seen.lock().unwrap() = Instant::now();
         self.s.frame.lock().unwrap().take()
+    }
+    /// (position, duration) in microseconds.
+    pub fn progress(&self) -> (i64, i64) {
+        (self.s.pos.load(SeqCst), self.s.dur.load(SeqCst))
     }
     pub fn toggle(&self) {
         self.s.paused.fetch_xor(true, SeqCst);

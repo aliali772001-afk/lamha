@@ -1,30 +1,90 @@
-use chrono::{DateTime, Local};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense};
+use crate::arabic::shape;
+use crate::video::{self, Player};
+use chrono::{DateTime, Datelike, Local};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense};
 use image::{DynamicImage, ImageDecoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::video::{self, Player};
+const ACCENT: Color32 = Color32::from_rgb(20, 160, 150);
 
-fn is_video(path: &Path) -> bool {
-    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
-    ["mp4", "m4v", "mov", "3gp", "mkv", "webm"].contains(&ext.as_str())
+const TEXTS: &[(&str, &str, &str)] = &[
+    ("library", "Library", "الصور"),
+    ("favorites", "Favorites", "المفضلة"),
+    ("albums", "Albums", "الألبومات"),
+    ("settings", "Settings", "الإعدادات"),
+    ("all", "All", "الكل"),
+    ("photos", "Photos", "صور"),
+    ("videos", "Videos", "فيديو"),
+    ("select", "Select", "تحديد"),
+    ("cancel", "Cancel", "إلغاء"),
+    ("add_fav", "♥ Favorite", "♥ مفضلة"),
+    ("selected", "selected", "محدد"),
+    ("language", "Language", "اللغة"),
+    ("theme", "Theme", "المظهر"),
+    ("dark", "Dark", "داكن"),
+    ("light", "Light", "فاتح"),
+    ("sort", "Sort", "الترتيب"),
+    ("newest", "Newest first", "الأحدث أولاً"),
+    ("oldest", "Oldest first", "الأقدم أولاً"),
+    ("per_row", "Photos per row", "عدد الصور في الصف"),
+    ("empty", "Nothing here yet. Allow photo access, then tap ⟳", "لا يوجد شيء هنا. اسمح بالوصول إلى الصور ثم اضغط ⟳"),
+    ("loading", "Loading…", "جارٍ التحميل…"),
+    ("name", "Name", "الاسم"),
+    ("size", "Size", "الحجم"),
+    ("date", "Date", "التاريخ"),
+    ("dims", "Dimensions", "الأبعاد"),
+    ("log", "Video log", "سجل الفيديو"),
+    ("tip", "Tip: pinch the grid to change the size of the photos", "نصيحة: قرّب بإصبعين على الشبكة لتغيير حجم الصور"),
+];
+
+const MONTHS_AR: [&str; 12] = [
+    "كانون الثاني", "شباط", "آذار", "نيسان", "أيار", "حزيران", "تموز", "آب", "أيلول", "تشرين الأول", "تشرين الثاني", "كانون الأول",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lang {
+    En,
+    Ar,
 }
-
-const ACCENT: Color32 = Color32::from_rgb(0, 122, 110);
+#[derive(Clone, Copy, PartialEq)]
+enum Theme {
+    Dark,
+    Light,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Library,
+    Favorites,
+    Albums,
+    Settings,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Photos,
+    Videos,
+}
 
 struct Photo {
     path: PathBuf,
     time: SystemTime,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Library,
-    Favorites,
-    Albums,
+pub fn is_video(path: &Path) -> bool {
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+    ["mp4", "m4v", "mov", "3gp", "mkv", "webm"].contains(&ext.as_str())
+}
+
+pub fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("dejavu".to_owned(), egui::FontData::from_static(include_bytes!("../assets/DejaVuSans.ttf")));
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        list.insert(0, "dejavu".to_owned());
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn scan(dir: &Path, depth: u8, out: &mut Vec<Photo>) {
@@ -51,9 +111,7 @@ fn scan(dir: &Path, depth: u8, out: &mut Vec<Photo>) {
 
 fn decode(path: &Path, max: u32) -> Option<egui::ColorImage> {
     if is_video(path) {
-        // Video thumbnails would open many decoders at once, so tiles show a play mark instead.
-        let _ = max;
-        return None;
+        return None; // Videos show a play mark; opening many decoders at once is unsafe.
     }
     let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
     let orientation = dec.orientation().ok();
@@ -69,6 +127,37 @@ fn decode(path: &Path, max: u32) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
+fn chip(ui: &mut egui::Ui, text: &str, on: bool) -> bool {
+    let fill = if on { ACCENT } else { ui.visuals().widgets.inactive.weak_bg_fill };
+    let color = if on { Color32::WHITE } else { ui.visuals().text_color() };
+    ui.add(egui::Button::new(RichText::new(text).color(color).size(15.0)).fill(fill).rounding(16.0)).clicked()
+}
+
+fn icon(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
+    ui.add(egui::Button::new(RichText::new(text).size(24.0).color(color)).frame(false)).clicked()
+}
+
+fn dir(rtl: bool) -> Layout {
+    if rtl { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }
+}
+
+fn line(rtl: bool, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(dir(rtl), add);
+}
+
+/// `first` sits at the start of the row, `second` at the end.
+fn split(rtl: bool, ui: &mut egui::Ui, first: impl FnOnce(&mut egui::Ui), second: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(dir(rtl), |ui| {
+        first(ui);
+        ui.with_layout(dir(!rtl), second);
+    });
+}
+
+fn clock(micros: i64) -> String {
+    let s = micros.max(0) / 1_000_000;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
 type Job = (PathBuf, u32);
 type Done = (Job, Option<egui::ColorImage>);
 
@@ -81,11 +170,22 @@ pub struct LamhaApp {
     cache: HashMap<Job, Option<egui::TextureHandle>>,
     favorites: HashSet<PathBuf>,
     fav_file: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    lang: Lang,
+    theme: Theme,
+    applied: Option<Theme>,
+    newest_first: bool,
     tab: Tab,
+    filter: Filter,
     album: Option<PathBuf>,
+    select_mode: bool,
+    selected: HashSet<PathBuf>,
     open: Option<usize>,
+    info: bool,
+    info_cache: Option<(PathBuf, Vec<String>)>,
     shown: Vec<usize>,
     columns: usize,
+    pinch: f32,
     zoom: f32,
     pan: egui::Vec2,
     last_log: String,
@@ -101,13 +201,13 @@ impl Default for LamhaApp {
 
 impl LamhaApp {
     pub fn new(data_dir: Option<PathBuf>) -> Self {
-        let fav_file = data_dir.map(|d| d.join("favorites.txt"));
+        let fav_file = data_dir.as_ref().map(|d| d.join("favorites.txt"));
         let favorites = fav_file
             .as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok())
             .map(|s| s.lines().map(PathBuf::from).collect())
             .unwrap_or_default();
-        Self {
+        let mut app = Self {
             photos: Vec::new(),
             scan_rx: None,
             last_scan: Instant::now() - Duration::from_secs(10),
@@ -116,16 +216,72 @@ impl LamhaApp {
             cache: HashMap::new(),
             favorites,
             fav_file,
+            data_dir,
+            lang: Lang::Ar,
+            theme: Theme::Dark,
+            applied: None,
+            newest_first: true,
             tab: Tab::Library,
+            filter: Filter::All,
             album: None,
+            select_mode: false,
+            selected: HashSet::new(),
             open: None,
+            info: false,
+            info_cache: None,
             shown: Vec::new(),
             columns: 3,
+            pinch: 1.0,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             last_log: video::read_log(),
             player: None,
             frame: None,
+        };
+        let text = app.data_dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("settings.txt")).ok()).unwrap_or_default();
+        for l in text.lines() {
+            match l.split_once('=') {
+                Some(("lang", "en")) => app.lang = Lang::En,
+                Some(("theme", "light")) => app.theme = Theme::Light,
+                Some(("sort", "old")) => app.newest_first = false,
+                Some(("cols", n)) => app.columns = n.parse().unwrap_or(3).clamp(2, 6),
+                _ => {}
+            }
+        }
+        app
+    }
+
+    fn save(&self) {
+        if let Some(d) = &self.data_dir {
+            let text = format!(
+                "lang={}\ntheme={}\ncols={}\nsort={}\n",
+                if self.lang == Lang::Ar { "ar" } else { "en" },
+                if self.theme == Theme::Dark { "dark" } else { "light" },
+                self.columns,
+                if self.newest_first { "new" } else { "old" }
+            );
+            let _ = std::fs::write(d.join("settings.txt"), text);
+        }
+    }
+
+    fn save_favorites(&self) {
+        if let Some(f) = &self.fav_file {
+            let text: Vec<_> = self.favorites.iter().map(|p| p.to_string_lossy()).collect();
+            let _ = std::fs::write(f, text.join("\n"));
+        }
+    }
+
+    fn tr(&self, key: &str) -> String {
+        let Some((_, en, ar)) = TEXTS.iter().find(|t| t.0 == key) else { return key.to_string() };
+        if self.lang == Lang::Ar { shape(ar) } else { en.to_string() }
+    }
+
+    fn month_label(&self, t: SystemTime) -> String {
+        let d = DateTime::<Local>::from(t);
+        if self.lang == Lang::Ar {
+            shape(&format!("{} {}", MONTHS_AR[d.month0() as usize], d.year()))
+        } else {
+            d.format("%B %Y").to_string()
         }
     }
 
@@ -174,17 +330,14 @@ impl LamhaApp {
         if !self.favorites.remove(&path) {
             self.favorites.insert(path);
         }
-        if let Some(f) = &self.fav_file {
-            let text: Vec<_> = self.favorites.iter().map(|p| p.to_string_lossy()).collect();
-            let _ = std::fs::write(f, text.join("\n"));
-        }
+        self.save_favorites();
     }
 
-    /// Square thumbnail, cropped from the center.
     fn tile(&mut self, ui: &mut egui::Ui, index: usize, side: f32) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
         if ui.is_rect_visible(rect) {
-            ui.painter().rect_filled(rect, 0.0, Color32::from_gray(230));
+            let base = if self.theme == Theme::Dark { Color32::from_gray(45) } else { Color32::from_gray(228) };
+            ui.painter().rect_filled(rect, 3.0, base);
             if let Some(t) = self.texture(index, 240) {
                 let s = t.size_vec2();
                 let m = s.x.min(s.y);
@@ -192,8 +345,21 @@ impl LamhaApp {
                 let uv = Rect::from_min_max(pos2(0.5, 0.5) - half, pos2(0.5, 0.5) + half);
                 ui.painter().image(t.id(), rect, uv, Color32::WHITE);
             }
-            if is_video(&self.photos[index].path) {
+            let path = self.photos[index].path.clone();
+            if is_video(&path) {
                 ui.painter().text(rect.left_bottom() + vec2(8.0, -6.0), Align2::LEFT_BOTTOM, "▶", FontId::proportional(20.0), Color32::WHITE);
+            }
+            if self.favorites.contains(&path) {
+                ui.painter().text(rect.right_bottom() + vec2(-8.0, -6.0), Align2::RIGHT_BOTTOM, "♥", FontId::proportional(16.0), Color32::WHITE);
+            }
+            if self.select_mode {
+                let c = rect.right_top() + vec2(-16.0, 16.0);
+                if self.selected.contains(&path) {
+                    ui.painter().circle_filled(c, 11.0, ACCENT);
+                    ui.painter().text(c, Align2::CENTER_CENTER, "✓", FontId::proportional(15.0), Color32::WHITE);
+                } else {
+                    ui.painter().circle_stroke(c, 10.0, egui::Stroke::new(2.0, Color32::WHITE));
+                }
             }
         }
         resp
@@ -205,37 +371,49 @@ impl LamhaApp {
         let side = (ui.available_width() - 2.0 * (n as f32 - 1.0)) / n as f32;
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for &i in &self.shown {
-            let month = DateTime::<Local>::from(self.photos[i].time).format("%B %Y").to_string();
+            let month = self.month_label(self.photos[i].time);
             if groups.last().map_or(true, |(m, _)| *m != month) {
                 groups.push((month, Vec::new()));
             }
-            if let Some(group) = groups.last_mut() {
-                group.1.push(i);
+            if let Some(g) = groups.last_mut() {
+                g.1.push(i);
             }
         }
+        let rtl = self.lang == Lang::Ar;
         for (month, items) in groups {
             ui.add_space(14.0);
-            ui.label(egui::RichText::new(month).size(18.0).strong());
+            ui.with_layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }), |ui| {
+                ui.label(RichText::new(month).size(18.0).strong());
+            });
             ui.add_space(4.0);
             for row in items.chunks(n) {
                 ui.horizontal(|ui| {
                     for &i in row {
                         if self.tile(ui, i, side).clicked() {
-                            self.open = Some(i);
-                            self.zoom = 1.0;
-                            self.pan = egui::Vec2::ZERO;
+                            let path = self.photos[i].path.clone();
+                            if self.select_mode {
+                                if !self.selected.remove(&path) {
+                                    self.selected.insert(path);
+                                }
+                            } else {
+                                self.open = Some(i);
+                                self.zoom = 1.0;
+                                self.pan = egui::Vec2::ZERO;
+                                self.info = false;
+                            }
                         }
                     }
                 });
             }
         }
+        ui.add_space(20.0);
     }
 
     fn albums(&mut self, ui: &mut egui::Ui) {
         let mut folders: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
         for (i, p) in self.photos.iter().enumerate() {
-            if let Some(dir) = p.path.parent() {
-                folders.entry(dir.to_path_buf()).or_default().push(i);
+            if let Some(d) = p.path.parent() {
+                folders.entry(d.to_path_buf()).or_default().push(i);
             }
         }
         let side = (ui.available_width() - 12.0) / 2.0;
@@ -243,14 +421,14 @@ impl LamhaApp {
         for row in list.chunks(2) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                for (dir, items) in row {
+                for (d, items) in row {
                     ui.vertical(|ui| {
                         ui.set_width(side);
                         if self.tile(ui, items[0], side).clicked() {
-                            self.album = Some(dir.clone());
+                            self.album = Some(d.clone());
                         }
-                        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("Storage");
-                        ui.strong(name);
+                        let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("Storage");
+                        ui.label(RichText::new(shape(name)).strong());
                         ui.weak(items.len().to_string());
                     });
                 }
@@ -259,20 +437,92 @@ impl LamhaApp {
         }
     }
 
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        let rtl = self.lang == Lang::Ar;
+        let mut changed = false;
+        let (t_lang, t_theme, t_sort, t_cols) = (self.tr("language"), self.tr("theme"), self.tr("sort"), self.tr("per_row"));
+        let (t_dark, t_light, t_new, t_old, t_log, t_tip) =
+            (self.tr("dark"), self.tr("light"), self.tr("newest"), self.tr("oldest"), self.tr("log"), self.tr("tip"));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(10.0);
+            line(rtl, ui, |ui| { ui.label(RichText::new(&t_lang).size(20.0).strong()); });
+            line(rtl, ui, |ui| {
+                if chip(ui, "English", self.lang == Lang::En) { self.lang = Lang::En; changed = true; }
+                if chip(ui, &shape("العربية"), self.lang == Lang::Ar) { self.lang = Lang::Ar; changed = true; }
+            });
+            ui.add_space(18.0);
+            line(rtl, ui, |ui| { ui.label(RichText::new(&t_theme).size(20.0).strong()); });
+            line(rtl, ui, |ui| {
+                if chip(ui, &t_dark, self.theme == Theme::Dark) { self.theme = Theme::Dark; changed = true; }
+                if chip(ui, &t_light, self.theme == Theme::Light) { self.theme = Theme::Light; changed = true; }
+            });
+            ui.add_space(18.0);
+            line(rtl, ui, |ui| { ui.label(RichText::new(&t_sort).size(20.0).strong()); });
+            line(rtl, ui, |ui| {
+                if chip(ui, &t_new, self.newest_first) { self.newest_first = true; changed = true; }
+                if chip(ui, &t_old, !self.newest_first) { self.newest_first = false; changed = true; }
+            });
+            ui.add_space(18.0);
+            line(rtl, ui, |ui| { ui.label(RichText::new(&t_cols).size(20.0).strong()); });
+            line(rtl, ui, |ui| {
+                for n in 2..=5 {
+                    if chip(ui, &n.to_string(), self.columns == n) { self.columns = n; changed = true; }
+                }
+            });
+            ui.add_space(18.0);
+            line(rtl, ui, |ui| { ui.weak(&t_tip); });
+            if !self.last_log.is_empty() {
+                ui.add_space(18.0);
+                ui.collapsing(&t_log, |ui| { ui.monospace(&self.last_log); });
+            }
+            ui.add_space(24.0);
+            line(rtl, ui, |ui| { ui.weak("Lamha 1.0"); });
+        });
+        if changed {
+            self.applied = None;
+            self.save();
+        }
+    }
+
+    fn info_lines(&mut self, index: usize) -> Vec<String> {
+        let path = self.photos[index].path.clone();
+        if let Some((p, lines)) = &self.info_cache {
+            if *p == path {
+                return lines.clone();
+            }
+        }
+        let mut lines = vec![format!("{}: {}", self.tr("name"), path.file_name().and_then(|n| n.to_str()).unwrap_or(""))];
+        lines.push(format!("{}: {}", self.tr("date"), DateTime::<Local>::from(self.photos[index].time).format("%d/%m/%Y %H:%M")));
+        if let Ok(m) = std::fs::metadata(&path) {
+            lines.push(format!("{}: {:.1} MB", self.tr("size"), m.len() as f64 / 1_048_576.0));
+        }
+        if let Ok((w, h)) = image::image_dimensions(&path) {
+            lines.push(format!("{}: {} × {}", self.tr("dims"), w, h));
+        }
+        if self.lang == Lang::Ar {
+            lines = lines.iter().map(|l| shape(l)).collect();
+        }
+        self.info_cache = Some((path, lines.clone()));
+        lines
+    }
+
     fn viewer(&mut self, ui: &mut egui::Ui, index: usize) {
         let pos = self.shown.iter().position(|&i| i == index).unwrap_or(0);
         let path = self.photos[index].path.clone();
+        let rtl = self.lang == Lang::Ar;
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new("< Back").size(20.0)).clicked() {
+            if icon(ui, "‹", Color32::WHITE) {
                 self.open = None;
             }
             let date = DateTime::<Local>::from(self.photos[index].time);
-            ui.label(date.format("%d %b %Y  %H:%M").to_string());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(date.format("%d/%m/%Y  %H:%M").to_string()).color(Color32::WHITE));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let fav = self.favorites.contains(&path);
-                let heart = egui::RichText::new(if fav { "♥" } else { "♡" }).size(28.0).color(ACCENT);
-                if ui.button(heart).clicked() {
+                if icon(ui, if fav { "♥" } else { "♡" }, if fav { Color32::from_rgb(255, 90, 110) } else { Color32::WHITE }) {
                     self.toggle_favorite(path.clone());
+                }
+                if icon(ui, "ⓘ", Color32::WHITE) {
+                    self.info = !self.info;
                 }
             });
         });
@@ -283,21 +533,17 @@ impl LamhaApp {
         }
         if self.zoom > 1.0 {
             self.pan += resp.drag_delta();
-        } else {
-            if resp.drag_stopped() {
-                // self.pan.x holds the swipe distance while not zoomed.
-                let next = if self.pan.x < -60.0 { pos + 1 } else if self.pan.x > 60.0 { pos.wrapping_sub(1) } else { pos };
-                if let Some(&i) = self.shown.get(next) {
-                    self.open = self.open.map(|_| i);
-                }
-                self.pan = egui::Vec2::ZERO;
-            } else if resp.dragged() {
-                self.pan.x += resp.drag_delta().x;
-            } else {
-                self.pan = egui::Vec2::ZERO;
+        } else if resp.drag_stopped() {
+            let next = if self.pan.x < -60.0 { pos + 1 } else if self.pan.x > 60.0 { pos.wrapping_sub(1) } else { pos };
+            if let Some(&i) = self.shown.get(next) {
+                self.open = self.open.map(|_| i);
             }
+            self.pan = egui::Vec2::ZERO;
+        } else if resp.dragged() {
+            self.pan.x += resp.drag_delta().x;
+        } else {
+            self.pan = egui::Vec2::ZERO;
         }
-        // Show the thumbnail until the large version is ready.
         let small = self.texture(index, 240);
         let large = if is_video(&path) {
             if self.player.as_ref().map_or(true, |p| p.path != path) {
@@ -333,11 +579,65 @@ impl LamhaApp {
             let target = Rect::from_center_size(rect.center() + self.pan, s * fit);
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter_at(rect).image(t.id(), target, uv, Color32::WHITE);
-            if self.player.as_ref().is_some_and(|p| p.paused() || p.ended()) {
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "▶", FontId::proportional(64.0), Color32::from_black_alpha(160));
-            }
         } else {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading…", FontId::proportional(16.0), Color32::GRAY);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, self.tr("loading"), FontId::proportional(16.0), Color32::GRAY);
+        }
+        if let Some(p) = &self.player {
+            if p.paused() || p.ended() {
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "▶", FontId::proportional(72.0), Color32::from_white_alpha(200));
+            }
+            let (now, total) = p.progress();
+            let y = rect.bottom() - 36.0;
+            let bar = Rect::from_min_max(pos2(rect.left() + 12.0, y), pos2(rect.right() - 12.0, y + 4.0));
+            ui.painter().rect_filled(bar, 2.0, Color32::from_white_alpha(70));
+            if total > 0 {
+                let w = bar.width() * (now as f32 / total as f32).clamp(0.0, 1.0);
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w, 4.0)), 2.0, ACCENT);
+            }
+            let label = if total > 0 { format!("{} / {}", clock(now), clock(total)) } else { clock(now) };
+            ui.painter().text(pos2(rect.left() + 12.0, y + 10.0), Align2::LEFT_TOP, label, FontId::proportional(14.0), Color32::WHITE);
+        }
+        if self.info {
+            let lines = self.info_lines(index);
+            let h = 26.0 * lines.len() as f32 + 20.0;
+            let r = Rect::from_min_max(pos2(rect.left(), rect.bottom() - h), rect.right_bottom());
+            ui.painter().rect_filled(r, 14.0, Color32::from_black_alpha(215));
+            for (k, l) in lines.iter().enumerate() {
+                let (x, anchor) = if rtl { (r.right() - 18.0, Align2::RIGHT_TOP) } else { (r.left() + 18.0, Align2::LEFT_TOP) };
+                ui.painter().text(pos2(x, r.top() + 12.0 + 26.0 * k as f32), anchor, l, FontId::proportional(16.0), Color32::WHITE);
+            }
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, title: String) {
+        let rtl = self.lang == Lang::Ar;
+        let t_select = if self.select_mode { self.tr("cancel") } else { self.tr("select") };
+        split(
+            rtl,
+            ui,
+            |ui| {
+                ui.label(RichText::new(title).size(30.0).strong());
+            },
+            |ui| {
+                let ink = ui.visuals().text_color();
+                if icon(ui, "⟳", ink) {
+                    self.rescan();
+                }
+                if chip(ui, &t_select, self.select_mode) {
+                    self.select_mode = !self.select_mode;
+                    self.selected.clear();
+                }
+            },
+        );
+        if self.tab != Tab::Albums || self.album.is_some() {
+            let labels = [(Filter::All, self.tr("all")), (Filter::Photos, self.tr("photos")), (Filter::Videos, self.tr("videos"))];
+            line(rtl, ui, |ui| {
+                for (f, text) in &labels {
+                    if chip(ui, text, self.filter == *f) {
+                        self.filter = *f;
+                    }
+                }
+            });
         }
     }
 }
@@ -369,78 +669,139 @@ impl eframe::App for LamhaApp {
                 self.cache.insert(job, Some(t));
             }
         }
-
+        if self.applied != Some(self.theme) {
+            ctx.set_visuals(if self.theme == Theme::Dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            self.applied = Some(self.theme);
+        }
         if self.open.is_none() {
             self.player = None;
             self.frame = None;
+            // Pinch on the grid to change the photo size.
+            let (z, touching) = ctx.input(|i| (i.zoom_delta(), i.multi_touch().is_some()));
+            self.pinch = if touching { self.pinch * z } else { 1.0 };
+            if self.pinch > 1.3 && self.columns > 2 {
+                self.columns -= 1;
+                self.pinch = 1.0;
+                self.save();
+            } else if self.pinch < 0.77 && self.columns < 6 {
+                self.columns += 1;
+                self.pinch = 1.0;
+                self.save();
+            }
         }
 
-        self.shown = (0..self.photos.len())
+        let (tab, album, filter) = (self.tab, self.album.clone(), self.filter);
+        let mut shown: Vec<usize> = (0..self.photos.len())
             .filter(|&i| {
                 let p = &self.photos[i].path;
-                match self.tab {
-                    Tab::Library => true,
+                let in_tab = match tab {
+                    Tab::Library | Tab::Settings => true,
                     Tab::Favorites => self.favorites.contains(p),
-                    Tab::Albums => self.album.as_deref() == p.parent(),
-                }
+                    Tab::Albums => album.as_deref() == p.parent(),
+                };
+                let kind = match filter {
+                    Filter::All => true,
+                    Filter::Photos => !is_video(p),
+                    Filter::Videos => is_video(p),
+                };
+                in_tab && kind
             })
             .collect();
+        if !self.newest_first {
+            shown.reverse();
+        }
+        self.shown = shown;
 
-        // Keep clear of the phone's status and navigation bars.
-        egui::TopBottomPanel::top("status").exact_height(34.0).show_separator_line(false).show(ctx, |_| {});
-        egui::TopBottomPanel::bottom("tabs").show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.columns(3, |cols| {
-                for (ui, (tab, name)) in cols.iter_mut().zip([(Tab::Library, "Library"), (Tab::Favorites, "Favorites"), (Tab::Albums, "Albums")]) {
-                    ui.vertical_centered(|ui| {
-                        let color = if self.tab == tab { ACCENT } else { Color32::GRAY };
-                        let text = egui::RichText::new(name).size(17.0).color(color);
-                        if ui.add(egui::Button::new(text).frame(false).min_size(vec2(90.0, 36.0))).clicked() {
-                            self.tab = tab;
-                            self.album = None;
-                            self.open = None;
-                        }
+        let dark = self.theme == Theme::Dark;
+        let panel = if self.open.is_some() {
+            Color32::BLACK
+        } else if dark {
+            Color32::from_rgb(18, 18, 20)
+        } else {
+            Color32::WHITE
+        };
+        let rtl = self.lang == Lang::Ar;
+
+        egui::TopBottomPanel::top("status").exact_height(34.0).show_separator_line(false).frame(egui::Frame::none().fill(panel)).show(ctx, |_| {});
+
+        if self.open.is_none() {
+            let bar = egui::Frame::none().fill(panel).inner_margin(egui::Margin { left: 0.0, right: 0.0, top: 6.0, bottom: 26.0 });
+            egui::TopBottomPanel::bottom("nav").frame(bar).show(ctx, |ui| {
+                if self.select_mode {
+                    let count = format!("{} {}", self.selected.len(), self.tr("selected"));
+                    let (t_fav, t_cancel) = (self.tr("add_fav"), self.tr("cancel"));
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(count).size(16.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            if chip(ui, &t_cancel, false) {
+                                self.select_mode = false;
+                                self.selected.clear();
+                            }
+                            if chip(ui, &t_fav, true) {
+                                let picked: Vec<_> = self.selected.drain().collect();
+                                self.favorites.extend(picked);
+                                self.save_favorites();
+                                self.select_mode = false;
+                            }
+                        });
                     });
+                    return;
                 }
+                let items = [
+                    (Tab::Library, "▦", self.tr("library")),
+                    (Tab::Favorites, "♥", self.tr("favorites")),
+                    (Tab::Albums, "▣", self.tr("albums")),
+                    (Tab::Settings, "⚙", self.tr("settings")),
+                ];
+                ui.columns(4, |cols| {
+                    for (ui, (t, symbol, label)) in cols.iter_mut().zip(items) {
+                        ui.vertical_centered(|ui| {
+                            let color = if self.tab == t { ACCENT } else { Color32::GRAY };
+                            let text = RichText::new(format!("{symbol}\n{label}")).size(14.0).color(color);
+                            if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                                self.tab = t;
+                                self.album = None;
+                                self.select_mode = false;
+                                self.selected.clear();
+                            }
+                        });
+                    }
+                });
             });
-            ui.add_space(30.0);
-        });
+        }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let central = egui::Frame::none().fill(panel).inner_margin(egui::Margin::symmetric(10.0, 0.0));
+        egui::CentralPanel::default().frame(central).show(ctx, |ui| {
             if let Some(i) = self.open {
                 self.viewer(ui, i);
                 return;
             }
-            let title = match (self.tab, &self.album) {
-                (Tab::Library, _) => "Library".to_string(),
-                (Tab::Favorites, _) => "Favorites".to_string(),
-                (_, Some(a)) => a.file_name().and_then(|n| n.to_str()).unwrap_or("Album").to_string(),
-                _ => "Albums".to_string(),
-            };
-            ui.horizontal(|ui| {
-                if self.album.is_some() && ui.button("<").clicked() {
-                    self.album = None;
-                }
-                ui.label(egui::RichText::new(title).size(30.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⟳").clicked() {
-                        self.rescan();
-                    }
-                    if ui.button(format!("{} per row", self.columns)).clicked() {
-                        self.columns = if self.columns >= 5 { 2 } else { self.columns + 1 };
-                    }
-                });
-            });
-            if !self.last_log.is_empty() {
-                ui.collapsing("Last video log", |ui| {
-                    ui.monospace(&self.last_log);
-                });
+            if self.tab == Tab::Settings {
+                let title = self.tr("settings");
+                line(rtl, ui, |ui| { ui.label(RichText::new(title).size(30.0).strong()); });
+                self.settings(ui);
+                return;
             }
-            egui::ScrollArea::vertical().id_salt((self.tab as u8, &self.album)).show(ui, |ui| {
+            let title = match (self.tab, &self.album) {
+                (Tab::Library, _) => self.tr("library"),
+                (Tab::Favorites, _) => self.tr("favorites"),
+                (_, Some(a)) => shape(a.file_name().and_then(|n| n.to_str()).unwrap_or("")),
+                _ => self.tr("albums"),
+            };
+            self.header(ui, title);
+            let ink = ui.visuals().text_color();
+            if self.album.is_some() && icon(ui, if rtl { "›" } else { "‹" }, ink) {
+                self.album = None;
+            }
+            let salt = (self.tab as u8, self.album.clone());
+            egui::ScrollArea::vertical().id_salt(salt).show(ui, |ui| {
                 if self.tab == Tab::Albums && self.album.is_none() {
                     self.albums(ui);
                 } else if self.shown.is_empty() {
-                    ui.weak("No photos yet. Allow photo access, then tap ⟳.");
+                    ui.add_space(30.0);
+                    ui.weak(self.tr("empty"));
                 } else {
                     self.grid(ui);
                 }
