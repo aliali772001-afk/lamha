@@ -37,6 +37,7 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("date", "Date", "التاريخ"),
     ("dims", "Dimensions", "الأبعاد"),
     ("log", "Video log", "سجل الفيديو"),
+    ("text", "Text rendering (try A, B, C if letters show lines)", "عرض النص (جرّب A و B و C إذا ظهرت خطوط بين الحروف)"),
     ("tip", "Tip: pinch the grid to change the size of the photos", "نصيحة: قرّب بإصبعين على الشبكة لتغيير حجم الصور"),
 ];
 
@@ -142,12 +143,12 @@ fn dir(rtl: bool) -> Layout {
 }
 
 fn line(rtl: bool, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.with_layout(dir(rtl), add);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), dir(rtl), add);
 }
 
 /// `first` sits at the start of the row, `second` at the end.
 fn split(rtl: bool, ui: &mut egui::Ui, first: impl FnOnce(&mut egui::Ui), second: impl FnOnce(&mut egui::Ui)) {
-    ui.with_layout(dir(rtl), |ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), dir(rtl), |ui| {
         first(ui);
         ui.with_layout(dir(!rtl), second);
     });
@@ -175,6 +176,7 @@ pub struct LamhaApp {
     theme: Theme,
     applied: Option<Theme>,
     newest_first: bool,
+    text_mode: u8,
     tab: Tab,
     filter: Filter,
     album: Option<PathBuf>,
@@ -221,6 +223,7 @@ impl LamhaApp {
             theme: Theme::Dark,
             applied: None,
             newest_first: true,
+            text_mode: 0,
             tab: Tab::Library,
             filter: Filter::All,
             album: None,
@@ -244,6 +247,7 @@ impl LamhaApp {
                 Some(("lang", "en")) => app.lang = Lang::En,
                 Some(("theme", "light")) => app.theme = Theme::Light,
                 Some(("sort", "old")) => app.newest_first = false,
+                Some(("text", n)) => app.text_mode = n.parse().unwrap_or(0).min(2),
                 Some(("cols", n)) => app.columns = n.parse().unwrap_or(3).clamp(2, 6),
                 _ => {}
             }
@@ -254,11 +258,12 @@ impl LamhaApp {
     fn save_settings(&self) {
         if let Some(d) = &self.data_dir {
             let text = format!(
-                "lang={}\ntheme={}\ncols={}\nsort={}\n",
+                "lang={}\ntheme={}\ncols={}\nsort={}\ntext={}\n",
                 if self.lang == Lang::Ar { "ar" } else { "en" },
                 if self.theme == Theme::Dark { "dark" } else { "light" },
                 self.columns,
-                if self.newest_first { "new" } else { "old" }
+                if self.newest_first { "new" } else { "old" },
+                self.text_mode
             );
             let _ = std::fs::write(d.join("settings.txt"), text);
         }
@@ -441,6 +446,7 @@ impl LamhaApp {
         let rtl = self.lang == Lang::Ar;
         let mut changed = false;
         let (t_lang, t_theme, t_sort, t_cols) = (self.tr("language"), self.tr("theme"), self.tr("sort"), self.tr("per_row"));
+        let t_text = self.tr("text");
         let (t_dark, t_light, t_new, t_old, t_log, t_tip) =
             (self.tr("dark"), self.tr("light"), self.tr("newest"), self.tr("oldest"), self.tr("log"), self.tr("tip"));
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -467,6 +473,13 @@ impl LamhaApp {
             line(rtl, ui, |ui| {
                 for n in 2..=5 {
                     if chip(ui, &n.to_string(), self.columns == n) { self.columns = n; changed = true; }
+                }
+            });
+            ui.add_space(18.0);
+            line(rtl, ui, |ui| { ui.label(RichText::new(&t_text).size(20.0).strong()); });
+            line(rtl, ui, |ui| {
+                for (n, name) in ["A", "B", "C"].iter().enumerate() {
+                    if chip(ui, name, self.text_mode as usize == n) { self.text_mode = n as u8; changed = true; }
                 }
             });
             ui.add_space(18.0);
@@ -672,6 +685,9 @@ impl eframe::App for LamhaApp {
         if self.applied != Some(self.theme) {
             ctx.set_visuals(if self.theme == Theme::Dark { egui::Visuals::dark() } else { egui::Visuals::light() });
             self.applied = Some(self.theme);
+            ctx.tessellation_options_mut(|o| o.round_text_to_pixels = self.text_mode != 1);
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+            ctx.set_zoom_factor(if self.text_mode == 2 { native.round().max(1.0) / native } else { 1.0 });
         }
         if self.open.is_none() {
             self.player = None;
