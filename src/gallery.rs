@@ -251,7 +251,7 @@ impl LamhaApp {
         app
     }
 
-    fn save(&self) {
+    fn save_settings(&self) {
         if let Some(d) = &self.data_dir {
             let text = format!(
                 "lang={}\ntheme={}\ncols={}\nsort={}\n",
@@ -480,7 +480,7 @@ impl LamhaApp {
         });
         if changed {
             self.applied = None;
-            self.save();
+            self.save_settings();
         }
     }
 
@@ -682,11 +682,11 @@ impl eframe::App for LamhaApp {
             if self.pinch > 1.3 && self.columns > 2 {
                 self.columns -= 1;
                 self.pinch = 1.0;
-                self.save();
+                self.save_settings();
             } else if self.pinch < 0.77 && self.columns < 6 {
                 self.columns += 1;
                 self.pinch = 1.0;
-                self.save();
+                self.save_settings();
             }
         }
 
