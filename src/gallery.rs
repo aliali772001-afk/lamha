@@ -1,3 +1,4 @@
+use crate::android;
 use crate::arabic::shape;
 use crate::video::{self, Player};
 use chrono::{DateTime, Datelike, Local};
@@ -5,7 +6,8 @@ use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rec
 use image::{DynamicImage, ImageDecoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const ACCENT: Color32 = Color32::from_rgb(20, 160, 150);
@@ -38,6 +40,12 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("dims", "Dimensions", "الأبعاد"),
     ("log", "Video log", "سجل الفيديو"),
     ("text", "Text rendering (try A, B, C if letters show lines)", "عرض النص (جرّب A و B و C إذا ظهرت خطوط بين الحروف)"),
+    ("delete", "Delete", "حذف"),
+    ("delete_q", "Delete the selected items?", "حذف العناصر المحددة؟"),
+    ("items", "item(s)", "عنصر"),
+    ("irreversible", "This cannot be undone.", "لا يمكن التراجع عن الحذف."),
+    ("select_all", "Select all", "تحديد الكل"),
+    ("need_access", "Allow All files access for Lamha on the screen that just opened, then try again.", "اسمح بالوصول إلى كل الملفات لتطبيق لمحة في الشاشة التي فُتحت ثم أعد المحاولة."),
     ("tip", "Tip: pinch the grid to change the size of the photos", "نصيحة: قرّب بإصبعين على الشبكة لتغيير حجم الصور"),
 ];
 
@@ -82,8 +90,24 @@ pub fn is_video(path: &Path) -> bool {
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("dejavu".to_owned(), egui::FontData::from_static(include_bytes!("../assets/DejaVuSans.ttf")));
+    let mut order = vec!["dejavu".to_owned()];
+    // Android ships good Arabic fonts; use one when it is there.
+    for p in [
+        "/system/fonts/NotoNaskhArabic-Regular.ttf",
+        "/system/fonts/NotoNaskhArabicUI-Regular.ttf",
+        "/system/fonts/NotoSansArabic-Regular.ttf",
+        "/system/fonts/NotoSansArabicUI-Regular.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(p) {
+            fonts.font_data.insert("arabic".to_owned(), egui::FontData::from_owned(bytes));
+            order.insert(0, "arabic".to_owned());
+            break;
+        }
+    }
     if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        list.insert(0, "dejavu".to_owned());
+        for (i, name) in order.into_iter().enumerate() {
+            list.insert(i, name);
+        }
     }
     ctx.set_fonts(fonts);
 }
@@ -110,28 +134,83 @@ fn scan(dir: &Path, depth: u8, out: &mut Vec<Photo>) {
     }
 }
 
-fn decode(path: &Path, max: u32) -> Option<egui::ColorImage> {
-    if is_video(path) {
-        return None; // Videos show a play mark; opening many decoders at once is unsafe.
-    }
-    let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
-    let orientation = dec.orientation().ok();
-    let mut img = DynamicImage::from_decoder(dec).ok()?;
-    if img.width() > max || img.height() > max {
-        img = img.thumbnail(max, max);
-    }
-    if let Some(o) = orientation {
-        img.apply_orientation(o);
-    }
+static VLOCK: Mutex<()> = Mutex::new(());
+
+struct Queue {
+    stack: Mutex<Vec<Job>>,
+    wake: Condvar,
+}
+
+struct Env {
+    cache: Option<PathBuf>,
+    marker: Option<PathBuf>,
+    bad: Mutex<HashSet<PathBuf>>,
+}
+
+fn to_color(img: &DynamicImage) -> egui::ColorImage {
     let rgba = img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+}
+
+/// Loads a picture at the wanted size. Small thumbnails are kept on disk so the next start is instant.
+fn load(env: &Env, path: &Path, max: u32) -> Option<egui::ColorImage> {
+    let file = if max <= 256 {
+        let stamp = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&(path, stamp), &mut h);
+        env.cache.as_ref().map(|d| d.join(format!("{:x}.jpg", std::hash::Hasher::finish(&h))))
+    } else {
+        None
+    };
+    if let Some(f) = &file {
+        if let Ok(img) = image::open(f) {
+            return Some(to_color(&img));
+        }
+    }
+    let img = if is_video(path) {
+        if env.bad.lock().unwrap().contains(path) {
+            return None;
+        }
+        let _one_at_a_time = VLOCK.lock().unwrap();
+        // If the app dies while decoding, the marker tells the next start to skip this video.
+        if let Some(m) = &env.marker {
+            let _ = std::fs::write(m, path.to_string_lossy().as_bytes());
+        }
+        let frame = video::thumbnail(path, max);
+        if let Some(m) = &env.marker {
+            let _ = std::fs::remove_file(m);
+        }
+        let f = frame?;
+        let bytes: Vec<u8> = f.pixels.iter().flat_map(|c| c.to_array()).collect();
+        DynamicImage::ImageRgba8(image::RgbaImage::from_raw(f.size[0] as u32, f.size[1] as u32, bytes)?)
+    } else {
+        let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+        let orientation = dec.orientation().ok();
+        let mut img = DynamicImage::from_decoder(dec).ok()?;
+        if img.width() > max || img.height() > max {
+            img = img.thumbnail(max, max);
+        }
+        if let Some(o) = orientation {
+            img.apply_orientation(o);
+        }
+        img
+    };
+    if let Some(f) = &file {
+        let _ = img.to_rgb8().save_with_format(f, image::ImageFormat::Jpeg);
+    }
+    Some(to_color(&img))
 }
 
 fn chip(ui: &mut egui::Ui, text: &str, on: bool) -> bool {
     let fill = if on { ACCENT } else { ui.visuals().widgets.inactive.weak_bg_fill };
     let color = if on { Color32::WHITE } else { ui.visuals().text_color() };
     ui.add(egui::Button::new(RichText::new(text).color(color).size(15.0)).fill(fill).rounding(16.0)).clicked()
+}
+
+fn danger(ui: &mut egui::Ui, text: &str) -> bool {
+    let fill = Color32::from_rgb(200, 50, 60);
+    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE).size(15.0)).fill(fill).rounding(16.0)).clicked()
 }
 
 fn icon(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
@@ -166,7 +245,7 @@ pub struct LamhaApp {
     photos: Vec<Photo>,
     scan_rx: Option<Receiver<Vec<Photo>>>,
     last_scan: Instant,
-    jobs: Option<Sender<Job>>,
+    jobs: Option<Arc<Queue>>,
     done: Option<Receiver<Done>>,
     cache: HashMap<Job, Option<egui::TextureHandle>>,
     favorites: HashSet<PathBuf>,
@@ -184,6 +263,8 @@ pub struct LamhaApp {
     selected: HashSet<PathBuf>,
     open: Option<usize>,
     info: bool,
+    confirm: Option<Vec<PathBuf>>,
+    notice: Option<(String, Instant)>,
     info_cache: Option<(PathBuf, Vec<String>)>,
     shown: Vec<usize>,
     columns: usize,
@@ -231,6 +312,8 @@ impl LamhaApp {
             selected: HashSet::new(),
             open: None,
             info: false,
+            confirm: None,
+            notice: None,
             info_cache: None,
             shown: Vec::new(),
             columns: 3,
@@ -304,31 +387,103 @@ impl LamhaApp {
     }
 
     fn start_worker(&mut self, ctx: egui::Context) {
-        let (jtx, jrx) = channel::<Job>();
+        let queue = Arc::new(Queue { stack: Mutex::new(Vec::new()), wake: Condvar::new() });
         let (dtx, drx) = channel::<Done>();
-        std::thread::spawn(move || {
-            for job in jrx {
-                let img = decode(&job.0, job.1);
-                if dtx.send((job, img)).is_err() {
+        let cache = self.data_dir.as_ref().map(|d| d.join("thumbs"));
+        if let Some(c) = &cache {
+            let _ = std::fs::create_dir_all(c);
+        }
+        let marker = self.data_dir.as_ref().map(|d| d.join("busy.txt"));
+        let mut bad = HashSet::new();
+        if let (Some(d), Some(m)) = (&self.data_dir, &marker) {
+            let list = d.join("bad_videos.txt");
+            if let Ok(p) = std::fs::read_to_string(m) {
+                use std::io::Write;
+                let _ = std::fs::remove_file(m);
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&list) {
+                    let _ = writeln!(f, "{p}");
+                }
+            }
+            if let Ok(t) = std::fs::read_to_string(&list) {
+                bad.extend(t.lines().map(PathBuf::from));
+            }
+        }
+        let env = Arc::new(Env { cache, marker, bad: Mutex::new(bad) });
+        for _ in 0..3 {
+            let (q, tx, ctx, env) = (queue.clone(), dtx.clone(), ctx.clone(), env.clone());
+            std::thread::spawn(move || loop {
+                let job = {
+                    let mut stack = q.stack.lock().unwrap();
+                    loop {
+                        if let Some(j) = stack.pop() {
+                            break j;
+                        }
+                        stack = q.wake.wait(stack).unwrap();
+                    }
+                };
+                let img = load(&env, &job.0, job.1);
+                if tx.send((job, img)).is_err() {
                     break;
                 }
                 ctx.request_repaint();
-            }
-        });
-        self.jobs = Some(jtx);
+            });
+        }
+        self.jobs = Some(queue);
         self.done = Some(drx);
     }
 
+    /// Newest requests are decoded first (last in, first out), so what is on screen wins.
     fn texture(&mut self, index: usize, max: u32) -> Option<egui::TextureHandle> {
         let job = (self.photos[index].path.clone(), max);
         if let Some(t) = self.cache.get(&job) {
             return t.clone();
         }
-        if let Some(tx) = &self.jobs {
-            let _ = tx.send(job.clone());
+        let mut dropped = None;
+        if let Some(q) = &self.jobs {
+            let mut stack = q.stack.lock().unwrap();
+            if stack.len() > 150 {
+                dropped = Some(stack.remove(0));
+            }
+            stack.push(job.clone());
+            q.wake.notify_one();
+        }
+        if let Some(d) = dropped {
+            self.cache.remove(&d);
         }
         self.cache.insert(job, None);
         None
+    }
+
+    fn best(&self, path: &Path) -> Option<egui::TextureHandle> {
+        for size in [2048u32, 720, 240] {
+            if let Some(Some(t)) = self.cache.get(&(path.to_path_buf(), size)) {
+                return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    fn delete_files(&mut self, paths: Vec<PathBuf>) {
+        self.confirm = None;
+        self.player = None;
+        self.frame = None;
+        self.open = None;
+        if !android::is_manager() {
+            android::request_manager();
+            self.notice = Some((self.tr("need_access"), Instant::now()));
+            return;
+        }
+        let mut gone = HashSet::new();
+        for p in &paths {
+            if std::fs::remove_file(p).is_ok() {
+                gone.insert(p.clone());
+            }
+        }
+        self.photos.retain(|p| !gone.contains(&p.path));
+        self.favorites.retain(|p| !gone.contains(p));
+        self.save_favorites();
+        self.select_mode = false;
+        self.selected.clear();
     }
 
     fn toggle_favorite(&mut self, path: PathBuf) {
@@ -523,18 +678,20 @@ impl LamhaApp {
         let pos = self.shown.iter().position(|&i| i == index).unwrap_or(0);
         let path = self.photos[index].path.clone();
         let rtl = self.lang == Lang::Ar;
+        let t_delete = self.tr("delete");
         ui.horizontal(|ui| {
             if icon(ui, "‹", Color32::WHITE) {
                 self.open = None;
             }
-            let date = DateTime::<Local>::from(self.photos[index].time);
-            ui.label(RichText::new(date.format("%d/%m/%Y  %H:%M").to_string()).color(Color32::WHITE));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if danger(ui, &t_delete) {
+                    self.confirm = Some(vec![path.clone()]);
+                }
                 let fav = self.favorites.contains(&path);
                 if icon(ui, if fav { "♥" } else { "♡" }, if fav { Color32::from_rgb(255, 90, 110) } else { Color32::WHITE }) {
                     self.toggle_favorite(path.clone());
                 }
-                if icon(ui, "ⓘ", Color32::WHITE) {
+                if icon(ui, "⚙", Color32::WHITE) {
                     self.info = !self.info;
                 }
             });
@@ -547,17 +704,23 @@ impl LamhaApp {
         if self.zoom > 1.0 {
             self.pan += resp.drag_delta();
         } else if resp.drag_stopped() {
-            let next = if self.pan.x < -60.0 { pos + 1 } else if self.pan.x > 60.0 { pos.wrapping_sub(1) } else { pos };
-            if let Some(&i) = self.shown.get(next) {
-                self.open = self.open.map(|_| i);
+            let (dx, dy) = (self.pan.x, self.pan.y);
+            if dy > 140.0 && dy > dx.abs() {
+                self.open = None; // swipe down closes the picture
+            } else {
+                let next = if dx < -60.0 { pos + 1 } else if dx > 60.0 { pos.wrapping_sub(1) } else { pos };
+                if let Some(&i) = self.shown.get(next) {
+                    self.open = self.open.map(|_| i);
+                }
             }
             self.pan = egui::Vec2::ZERO;
         } else if resp.dragged() {
-            self.pan.x += resp.drag_delta().x;
+            let d = resp.drag_delta();
+            self.pan.x += d.x;
+            self.pan.y = (self.pan.y + d.y).max(0.0);
         } else {
             self.pan = egui::Vec2::ZERO;
         }
-        let small = self.texture(index, 240);
         let large = if is_video(&path) {
             if self.player.as_ref().map_or(true, |p| p.path != path) {
                 self.player = Some(Player::start(path.clone(), ui.ctx().clone()));
@@ -581,12 +744,24 @@ impl LamhaApp {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             self.zoom = 1.0;
-            self.frame.clone()
+            let cover = self.texture(index, 240);
+            self.frame.clone().or(cover)
         } else {
             self.player = None;
-            self.texture(index, 2048)
+            // Neighbours first, then this picture (full size, then a fast medium size that is decoded first).
+            for n in [pos + 1, pos.wrapping_sub(1)] {
+                if let Some(&j) = self.shown.get(n) {
+                    if !is_video(&self.photos[j].path) {
+                        self.texture(j, 720);
+                    }
+                }
+            }
+            self.texture(index, 240);
+            self.texture(index, 2048);
+            self.texture(index, 720);
+            self.best(&path)
         };
-        if let Some(t) = large.or(small) {
+        if let Some(t) = large {
             let s = t.size_vec2();
             let fit = (rect.width() / s.x).min(rect.height() / s.y) * self.zoom;
             let target = Rect::from_center_size(rect.center() + self.pan, s * fit);
@@ -632,10 +807,6 @@ impl LamhaApp {
                 ui.label(RichText::new(title).size(30.0).strong());
             },
             |ui| {
-                let ink = ui.visuals().text_color();
-                if icon(ui, "⟳", ink) {
-                    self.rescan();
-                }
                 if chip(ui, &t_select, self.select_mode) {
                     self.select_mode = !self.select_mode;
                     self.selected.clear();
@@ -662,9 +833,37 @@ impl eframe::App for LamhaApp {
             self.rescan();
         }
         if let Some(list) = self.scan_rx.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.photos = list;
+            let same = list.len() == self.photos.len()
+                && list.first().map(|p| &p.path) == self.photos.first().map(|p| &p.path);
             self.scan_rx = None;
-            self.open = None;
+            if !same {
+                self.photos = list;
+                self.open = None;
+            }
+        }
+        // New pictures show up on their own, without a refresh button.
+        if self.open.is_none() && self.scan_rx.is_none() && self.last_scan.elapsed() > Duration::from_secs(20) {
+            self.rescan();
+        }
+        ctx.request_repaint_after(Duration::from_secs(5));
+        if self.notice.as_ref().map_or(false, |(_, t)| t.elapsed() > Duration::from_secs(8)) {
+            self.notice = None;
+        }
+        // The phone's back gesture.
+        let back = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }) && format!("{e:?}").contains("BrowserBack"))
+        });
+        if back {
+            if self.confirm.is_some() {
+                self.confirm = None;
+            } else if self.open.is_some() {
+                self.open = None;
+            } else if self.select_mode {
+                self.select_mode = false;
+                self.selected.clear();
+            } else if self.album.is_some() {
+                self.album = None;
+            }
         }
         // Retry while empty, so photos appear once permission is granted.
         if self.photos.is_empty() {
@@ -744,24 +943,25 @@ impl eframe::App for LamhaApp {
             let bar = egui::Frame::none().fill(panel).inner_margin(egui::Margin { left: 0.0, right: 0.0, top: 6.0, bottom: 26.0 });
             egui::TopBottomPanel::bottom("nav").frame(bar).show(ctx, |ui| {
                 if self.select_mode {
-                    let count = format!("{} {}", self.selected.len(), self.tr("selected"));
-                    let (t_fav, t_cancel) = (self.tr("add_fav"), self.tr("cancel"));
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(RichText::new(count).size(16.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(12.0);
-                            if chip(ui, &t_cancel, false) {
-                                self.select_mode = false;
-                                self.selected.clear();
-                            }
-                            if chip(ui, &t_fav, true) {
-                                let picked: Vec<_> = self.selected.drain().collect();
-                                self.favorites.extend(picked);
-                                self.save_favorites();
-                                self.select_mode = false;
-                            }
-                        });
+                    let (t_all, t_del, t_fav, t_cancel) = (self.tr("select_all"), self.tr("delete"), self.tr("add_fav"), self.tr("cancel"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(8.0);
+                        if chip(ui, &t_all, false) {
+                            self.selected = self.shown.iter().map(|&i| self.photos[i].path.clone()).collect();
+                        }
+                        if danger(ui, &t_del) && !self.selected.is_empty() {
+                            self.confirm = Some(self.selected.iter().cloned().collect());
+                        }
+                        if chip(ui, &t_fav, true) {
+                            let picked: Vec<_> = self.selected.drain().collect();
+                            self.favorites.extend(picked);
+                            self.save_favorites();
+                            self.select_mode = false;
+                        }
+                        if chip(ui, &t_cancel, false) {
+                            self.select_mode = false;
+                            self.selected.clear();
+                        }
                     });
                     return;
                 }
@@ -800,11 +1000,19 @@ impl eframe::App for LamhaApp {
                 self.settings(ui);
                 return;
             }
-            let title = match (self.tab, &self.album) {
+            if let Some((m, _)) = &self.notice {
+                ui.add_space(6.0);
+                ui.colored_label(ACCENT, m);
+            }
+            let title = if self.select_mode {
+                format!("{} {}", self.selected.len(), self.tr("selected"))
+            } else {
+                match (self.tab, &self.album) {
                 (Tab::Library, _) => self.tr("library"),
                 (Tab::Favorites, _) => self.tr("favorites"),
                 (_, Some(a)) => shape(a.file_name().and_then(|n| n.to_str()).unwrap_or("")),
                 _ => self.tr("albums"),
+                }
             };
             self.header(ui, title);
             let ink = ui.visuals().text_color();
@@ -823,5 +1031,33 @@ impl eframe::App for LamhaApp {
                 }
             });
         });
+
+        if let Some(paths) = self.confirm.clone() {
+            let message = format!("{}\n{} {}\n{}", self.tr("delete_q"), paths.len(), self.tr("items"), self.tr("irreversible"));
+            let (t_del, t_cancel) = (self.tr("delete"), self.tr("cancel"));
+            let mut action = 0;
+            egui::Window::new("confirm")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(message).size(17.0));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if danger(ui, &t_del) {
+                            action = 1;
+                        }
+                        if chip(ui, &t_cancel, false) {
+                            action = 2;
+                        }
+                    });
+                });
+            match action {
+                1 => self.delete_files(paths),
+                2 => self.confirm = None,
+                _ => {}
+            }
+        }
     }
 }

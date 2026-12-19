@@ -1,3 +1,4 @@
+mod android;
 mod arabic;
 mod gallery;
 mod video;
@@ -10,6 +11,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
     std::panic::set_hook(Box::new(|info| video::log(&format!("panic: {info}"))));
+    android::init(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
     let _ = request_storage_permissions(&app);
 
     let data_dir = app.internal_data_path();
